@@ -253,6 +253,36 @@ changes, so the scheduler adapts:
   `linkfuse status` still shows data used per link, so mobile data use is
   visible.
 
-## 11. Open questions for the user
+## 11. Tuning decisions from the simulation tests (2026-12-01)
+
+Building the engine against real TCP in simulation changed several details
+of §5. These replace the earlier text where they differ:
+
+- **Scheduling (§5.3):** one shared send queue in app order. Each packet
+  in the backlog is assigned, in order, to the link where it would arrive
+  first, given what is already assigned to each link at its pacing rate
+  and half its RTT. A link sends the first packet assigned to it when its
+  pacer allows. Looking only at the head packet starved the second link.
+- **Delivery rate:** ACKs carry the receiver's clock time of the last
+  frame counted; rate = bytes ÷ receiver time over at least 100 ms, max
+  over 5 s. ACK timing at the sender was too jittery.
+- **Pacing:** BBR-style. Startup at 2× until the rate stops growing while
+  the link is busy, or queueing delay passes 10 ms. Then drain at 0.75×,
+  then cycle 1.25×/0.85×/1×6, skipping the probe while queueing delay is
+  over 30 ms. Pacing never drops below 4 Mbit/s, so lightly used links
+  (the TCP-ACK direction) are not throttled when traffic moves onto them.
+- **Probes:** every 50 ms (not 250 ms), giving a fast RTT and queueing
+  signal. A link still counts as down after 1 s of silence, but it stops
+  getting data after max(200 ms, 2×SRTT + 4×RTTVar).
+- **New links:** 0.5 s probation before carrying data while another link
+  is established; at session start only the single best link is used for
+  the first 0.5 s.
+- **Reordering (§5.4):** wait = RTT gap + 4 × the largest RTT variation,
+  20–300 ms. A packet that turns up after its gap was skipped is delivered
+  anyway (once).
+- **Send queue:** limit = 150 ms at the pacing rate (64–256 packets). When
+  full, the oldest packet is dropped, not the newest.
+
+## 12. Open questions for the user
 
 - Which Oracle region is the VM in? (Sets the delays we test against.)
