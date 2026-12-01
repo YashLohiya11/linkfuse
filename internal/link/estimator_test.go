@@ -29,6 +29,14 @@ func TestRTTEWMA(t *testing.T) {
 	}
 }
 
+func TestRTTZeroSampleCounts(t *testing.T) {
+	e := NewEstimator(t0)
+	e.OnProbeReply(t0.UnixNano(), t0) // below clock resolution
+	if e.RTT() <= 0 {
+		t.Fatal("a probe reply must yield a positive RTT")
+	}
+}
+
 func TestRateFromAcks(t *testing.T) {
 	e := NewEstimator(t0)
 	if e.Rate() != 0 {
@@ -65,6 +73,17 @@ func TestLoss(t *testing.T) {
 	}
 	if e.BytesSent() != 100000 {
 		t.Fatalf("bytes sent %d", e.BytesSent())
+	}
+}
+
+func TestLossNeedsRTT(t *testing.T) {
+	e := NewEstimator(t0)
+	for i := 0; i < 100; i++ {
+		e.OnSent(1000, at(90))
+	}
+	e.OnAck(proto.AckEntry{Packets: 50}, at(100))
+	if e.Loss() != 0 {
+		t.Fatalf("loss %v before any RTT sample", e.Loss())
 	}
 }
 

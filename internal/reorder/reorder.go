@@ -22,6 +22,11 @@ func New(maxPackets int) *Buffer {
 	return &Buffer{max: maxPackets, pending: make(map[uint64]entry)}
 }
 
+// Start sets the first expected seq, for when the sender's numbering is
+// known (an engine's data always starts at 1). Without it, the first packet
+// pushed sets it.
+func (b *Buffer) Start(seq uint64) { b.next = seq }
+
 // Push adds a packet and returns the packets now in order, oldest first.
 // Duplicates and packets older than the expected seq are dropped.
 func (b *Buffer) Push(seq uint64, pkt []byte, now time.Time) [][]byte {

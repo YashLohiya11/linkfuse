@@ -82,6 +82,9 @@ func (e *Estimator) OnProbeReply(sentNanos int64, now time.Time) {
 	if s < 0 {
 		return
 	}
+	// A reply cannot take zero time; 0 only means the clock is coarser than
+	// the RTT (common on Windows). Keep it positive so 0 still means "none".
+	s = max(s, time.Microsecond)
 	if e.srtt == 0 {
 		e.srtt = s
 	} else {
@@ -115,7 +118,8 @@ func (e *Estimator) OnAck(a proto.AckEntry, now time.Time) {
 		base = e.acks[j]
 		e.acks = e.acks[j:]
 	}
-	if dSent := int64(cur.sentRef) - int64(base.sentRef); dSent > 0 {
+	// Without an RTT sample we cannot tell lost packets from ones in flight.
+	if dSent := int64(cur.sentRef) - int64(base.sentRef); dSent > 0 && e.srtt > 0 {
 		l := 1 - float64(int64(cur.peer)-int64(base.peer))/float64(dSent)
 		e.loss = min(max(l, 0), 1)
 	}

@@ -85,6 +85,21 @@ func TestPacer(t *testing.T) {
 	}
 }
 
+func TestPacerWaitDoesNotSpend(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	p := NewPacer()
+	p.SetRate(1e6 / 1.25)
+	if w, ok := p.Wait(5000, t0); !ok || w != 0 {
+		t.Fatalf("wait %v ok %v", w, ok)
+	}
+	if _, ok := p.Allow(5000, t0); !ok {
+		t.Fatal("Wait spent tokens")
+	}
+	if w, ok := p.Wait(1000, t0); ok || w < 990*time.Microsecond || w > 1010*time.Microsecond {
+		t.Fatalf("wait %v ok %v", w, ok)
+	}
+}
+
 func TestPacerMinRate(t *testing.T) {
 	p := NewPacer()
 	p.SetRate(0)

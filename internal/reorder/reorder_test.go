@@ -86,6 +86,13 @@ func TestPushCopies(t *testing.T) {
 	eq(t, b.Push(2, p(2), t0), 2, 3)
 }
 
+func TestStartSetsExpected(t *testing.T) {
+	b := New(4096)
+	b.Start(1)
+	eq(t, b.Push(2, p(2), t0))
+	eq(t, b.Push(1, p(1), t0), 1, 2)
+}
+
 func TestWaitFor(t *testing.T) {
 	ms := time.Millisecond
 	for _, c := range []struct{ in, want time.Duration }{
