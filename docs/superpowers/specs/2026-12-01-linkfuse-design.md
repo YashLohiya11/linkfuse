@@ -246,8 +246,13 @@ changes, so the scheduler adapts:
   `linkfuse down`) removes leftover routes first. A Windows service that
   starts at boot is a later feature.
 
-## 10. Open questions for the user
+## 10. Decided by the user
 
-- Should the hotspot always carry its full share, or only be used when
-  Wi‑Fi alone isn't enough? (Mobile data limits.)
+- **Both links always carry their full share** (user, 2026-12-01). No
+  backup or overflow mode; the scheduler uses every link at full capacity.
+  `linkfuse status` still shows data used per link, so mobile data use is
+  visible.
+
+## 11. Open questions for the user
+
 - Which Oracle region is the VM in? (Sets the delays we test against.)
