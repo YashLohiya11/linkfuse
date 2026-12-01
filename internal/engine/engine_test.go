@@ -6,14 +6,21 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/YashLohiya11/linkfuse/internal/crypto"
+	"github.com/YashLohiya11/linkfuse/internal/handshake"
 	"github.com/YashLohiya11/linkfuse/internal/proto"
 )
 
-var psk = [32]byte{7, 7, 7}
+var (
+	psk = [32]byte{7, 7, 7}
+	cr  = [16]byte{1, 1} // the client's handshake random
+	sr  = [16]byte{2, 2} // the server's handshake random
+	srv = Config{PSK: psk, SessionID: sid, ClientRand: cr, ServerRand: sr}
+)
 
 const sid = 4242
 
@@ -74,11 +81,13 @@ func newPair(t *testing.T, nLinks int) (c, s *Engine, cs, ss *sink, cancel func(
 	t.Helper()
 	cs, ss = &sink{}, &sink{}
 	var err error
-	c, err = New(Config{PSK: psk, SessionID: sid, IsClient: true, Deliver: cs.deliver})
+	c, err = New(Config{PSK: psk, SessionID: sid, IsClient: true, ClientRand: cr, Deliver: cs.deliver})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err = New(Config{PSK: psk, SessionID: sid, IsClient: false, Deliver: ss.deliver})
+	sc := srv
+	sc.Deliver = ss.deliver
+	s, err = New(sc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,18 +215,35 @@ func TestEngineDeliversInOrder(t *testing.T) {
 	checkInOrder(t, cs, 1000)
 }
 
+// forge seals a frame as the client of session (cr, sr) would.
 func forge(t *testing.T, key [32]byte, session uint32, seq uint64, typ proto.FrameType, pt []byte) []byte {
 	t.Helper()
-	k, err := crypto.DeriveKeys(key, session, true)
+	k, err := handshake.SessionKeys(key, session, cr, sr, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return crypto.Seal(k.Send, proto.Header{Type: typ, LinkID: 0, SessionID: session, Seq: seq}, pt, nil)
 }
 
+// forgeHello seals a Hello with the handshake key.
+func forgeHello(t *testing.T, key [32]byte, clientRand [16]byte) []byte {
+	t.Helper()
+	k, err := handshake.Key(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := handshake.Seal(k, proto.TypeHello, 0, sid, handshake.Hello{ClientRand: clientRand, TimeNanos: time.Now().UnixNano()}.Marshal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
 func TestEngineDropsForgedFrames(t *testing.T) {
 	ss := &sink{}
-	s, err := New(Config{PSK: psk, SessionID: sid, Deliver: ss.deliver})
+	sc := srv
+	sc.Deliver = ss.deliver
+	s, err := New(sc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,6 +254,8 @@ func TestEngineDropsForgedFrames(t *testing.T) {
 		forge(t, psk, sid+1, 1, proto.TypeData, data),       // wrong session
 		{1, 2, 3}, // garbage
 		forge(t, psk, sid, 2, proto.TypeData, []byte{1, 2, 3}), // valid crypto, malformed data
+		forgeHello(t, [32]byte{9}, cr),                         // hello, wrong PSK
+		forgeHello(t, psk, [16]byte{9}),                        // hello for another client run
 	}
 	for i, f := range bad {
 		if err := s.HandleDatagram(f, rec); err == nil {
@@ -271,12 +299,14 @@ func TestSendPacketNoLink(t *testing.T) {
 }
 
 func TestServerLearnsNewPath(t *testing.T) {
-	s, err := New(Config{PSK: psk, SessionID: sid, Deliver: func([]byte) {}})
+	sc := srv
+	sc.Deliver = func([]byte) {}
+	s, err := New(sc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	x, y := &recorder{}, &recorder{}
-	if err := s.HandleDatagram(forge(t, psk, sid, 1, proto.TypeHello, nil), x); err != nil {
+	if err := s.HandleDatagram(forgeHello(t, psk, cr), x); err != nil {
 		t.Fatal(err)
 	}
 	if x.count() != 1 {
@@ -299,6 +329,71 @@ func TestServerLearnsNewPath(t *testing.T) {
 	}
 	if y.count() < 2 {
 		t.Fatalf("data not sent to new path Y: %d", y.count())
+	}
+}
+
+// The server restarts (new engine, new ServerRand, counters from 1): the
+// client must notice the new HelloAck, rekey, and carry on by itself.
+func TestClientRecoversFromServerRestart(t *testing.T) {
+	cs := &sink{}
+	var server atomic.Pointer[Engine]
+	ss := &sink{}
+	newServer := func(rand [16]byte) *Engine {
+		sc := srv
+		sc.ServerRand = rand
+		sc.Deliver = ss.deliver
+		e, err := New(sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s1 := newServer(sr)
+	server.Store(s1)
+	sctx1, stop1 := context.WithCancel(ctx)
+	go s1.Run(sctx1)
+	c, err := New(Config{PSK: psk, SessionID: sid, IsClient: true, ClientRand: cr, Deliver: cs.deliver})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go c.Run(ctx)
+	for i := 0; i < 2; i++ {
+		var up, down *memPath
+		up = newMemPath(func() *Engine { return server.Load() }, func() PacketLink { return down })
+		down = newMemPath(func() *Engine { return c }, func() PacketLink { return up })
+		c.AddLink(uint8(i), up)
+	}
+	waitFor(t, func() bool { return aliveCount(c) == 2 }, 2*time.Second, "links up")
+	sendAll(t, c, 50)
+	waitFor(t, func() bool { return ss.len() == 50 }, 5*time.Second, "data before restart")
+
+	stop1()
+	s2 := newServer([16]byte{3, 3}) // restarted server: fresh random, counters from 1
+	sctx2, stop2 := context.WithCancel(ctx)
+	defer stop2()
+	go s2.Run(sctx2)
+	server.Store(s2)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for ss.len() < 51 {
+		if time.Now().After(deadline) {
+			t.Fatal("no data reached the restarted server within 2s")
+		}
+		_ = c.SendPacket(packet(1000))
+		time.Sleep(20 * time.Millisecond)
+	}
+	// And the other direction: the restarted server's counters start at 1
+	// again, which the client must accept after rekeying.
+	before := cs.len()
+	deadline = time.Now().Add(2 * time.Second)
+	for cs.len() == before {
+		if time.Now().After(deadline) {
+			t.Fatal("restarted server's data never reached the client")
+		}
+		_ = s2.SendPacket(packet(2000))
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

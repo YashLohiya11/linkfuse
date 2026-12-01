@@ -42,6 +42,28 @@ func DeriveKeys(psk [32]byte, sessionID uint32, isClient bool) (*Keys, error) {
 	return &Keys{Send: s2c, Recv: c2s}, nil
 }
 
+// DeriveKeysWithSalt is DeriveKeys with a caller-chosen salt (the handshake
+// mixes both sides' random values into it, so keys never repeat).
+func DeriveKeysWithSalt(psk [32]byte, salt []byte, isClient bool) (*Keys, error) {
+	c2s, err := deriveAEAD(psk, salt, "linkfuse c2s")
+	if err != nil {
+		return nil, err
+	}
+	s2c, err := deriveAEAD(psk, salt, "linkfuse s2c")
+	if err != nil {
+		return nil, err
+	}
+	if isClient {
+		return &Keys{Send: c2s, Recv: s2c}, nil
+	}
+	return &Keys{Send: s2c, Recv: c2s}, nil
+}
+
+// DeriveAEAD derives one AEAD from the PSK for a given purpose.
+func DeriveAEAD(psk [32]byte, info string) (cipher.AEAD, error) {
+	return deriveAEAD(psk, nil, info)
+}
+
 func deriveAEAD(psk [32]byte, salt []byte, info string) (cipher.AEAD, error) {
 	key := make([]byte, chacha20poly1305.KeySize)
 	if _, err := io.ReadFull(hkdf.New(sha256.New, psk[:], salt, []byte(info)), key); err != nil {

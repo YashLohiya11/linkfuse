@@ -6,12 +6,14 @@ package engine
 
 import (
 	"context"
+	"crypto/cipher"
 	"errors"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/YashLohiya11/linkfuse/internal/crypto"
+	"github.com/YashLohiya11/linkfuse/internal/handshake"
 	"github.com/YashLohiya11/linkfuse/internal/link"
 	"github.com/YashLohiya11/linkfuse/internal/proto"
 	"github.com/YashLohiya11/linkfuse/internal/reorder"
@@ -45,7 +47,10 @@ type Config struct {
 	PSK       [32]byte
 	SessionID uint32
 	IsClient  bool
-	Deliver   func(ip []byte) // called with packets in order; must not call back into the engine synchronously
+	// ClientRand is the client's handshake random (both sides). ServerRand
+	// is the server's (server side only; the client learns it from HelloAck).
+	ClientRand, ServerRand [16]byte
+	Deliver                func(ip []byte) // called with packets in order; must not call back into the engine synchronously
 }
 
 // LinkStatus is a snapshot of one link for display.
@@ -82,8 +87,13 @@ type outFrame struct {
 
 // Engine is one bonded session. All methods are safe for concurrent use.
 type Engine struct {
-	cfg  Config
-	keys *crypto.Keys
+	cfg   Config
+	hsKey cipher.AEAD // seals Hello / HelloAck
+
+	// keys are the session's data keys. A client has none until the first
+	// HelloAck; serverRand is the ServerRand they were derived from.
+	keys       *crypto.Keys
+	serverRand [16]byte
 
 	deliverMu sync.Mutex // serializes Deliver so packets leave in order
 
@@ -100,19 +110,55 @@ type Engine struct {
 
 // New creates an engine for one session.
 func New(cfg Config) (*Engine, error) {
-	k, err := crypto.DeriveKeys(cfg.PSK, cfg.SessionID, cfg.IsClient)
+	hk, err := handshake.Key(cfg.PSK)
 	if err != nil {
 		return nil, err
 	}
-	rb := reorder.New(reorderCap)
-	rb.Start(1) // the peer's data seq starts at 1
-	return &Engine{
-		cfg:     cfg,
-		keys:    k,
-		reorder: rb,
-		links:   make(map[uint8]*linkState),
-		wake:    make(chan struct{}, 1),
-	}, nil
+	e := &Engine{
+		cfg:   cfg,
+		hsKey: hk,
+		links: make(map[uint8]*linkState),
+		wake:  make(chan struct{}, 1),
+	}
+	e.resetSessionLocked()
+	if !cfg.IsClient {
+		if e.keys, err = handshake.SessionKeys(cfg.PSK, cfg.SessionID, cfg.ClientRand, cfg.ServerRand, false); err != nil {
+			return nil, err
+		}
+		e.serverRand = cfg.ServerRand
+	}
+	return e, nil
+}
+
+// resetSessionLocked starts the per-key state afresh: counters, replay
+// window and reorder buffer. Queued packets are renumbered from 1.
+func (e *Engine) resetSessionLocked() {
+	e.sendSeq = 0
+	e.replay = crypto.ReplayWindow{}
+	e.reorder = reorder.New(reorderCap)
+	e.reorder.Start(1) // the peer's data seq starts at 1
+	e.dataSeq = 0
+	for i := range e.pending {
+		e.dataSeq++
+		e.pending[i].seq = e.dataSeq
+	}
+}
+
+// helloLocked seals a Hello or HelloAck for immediate sending on ls.
+func (e *Engine) helloLocked(ls *linkState, typ proto.FrameType, pt []byte, now time.Time, out []outFrame) []outFrame {
+	if ls.path == nil {
+		return out
+	}
+	f, err := handshake.Seal(e.hsKey, typ, ls.id, e.cfg.SessionID, pt)
+	if err != nil {
+		return out
+	}
+	ls.est.OnSent(len(f), now)
+	return append(out, outFrame{ls.path, f})
+}
+
+func (e *Engine) helloPayload(now time.Time) []byte {
+	return handshake.Hello{ClientRand: e.cfg.ClientRand, TimeNanos: now.UnixNano()}.Marshal()
 }
 
 func (e *Engine) linkLocked(id uint8, now time.Time) *linkState {
@@ -159,9 +205,46 @@ func (e *Engine) AddLink(id uint8, l PacketLink) {
 	e.mu.Lock()
 	ls := e.linkLocked(id, now)
 	ls.path = l
-	out := e.controlLocked(ls, proto.TypeHello, nil, now, nil)
+	ls.helloAcked = false
+	out := e.helloLocked(ls, proto.TypeHello, e.helloPayload(now), now, nil)
 	e.mu.Unlock()
 	send(out)
+}
+
+// openHandshakeLocked handles an authenticated Hello or HelloAck. It
+// returns the frames to send in reply.
+func (e *Engine) openHandshakeLocked(typ proto.FrameType, pt []byte) error {
+	switch typ {
+	case proto.TypeHello:
+		h, err := handshake.UnmarshalHello(pt)
+		if err != nil {
+			return err
+		}
+		if e.cfg.IsClient || h.ClientRand != e.cfg.ClientRand {
+			return ErrBadSession // another client run: internal/server decides
+		}
+	case proto.TypeHelloAck:
+		a, err := handshake.UnmarshalHelloAck(pt)
+		if err != nil {
+			return err
+		}
+		if !e.cfg.IsClient || a.ClientRand != e.cfg.ClientRand {
+			return ErrBadSession
+		}
+		if e.keys == nil || a.ServerRand != e.serverRand {
+			// First contact, or the server restarted: new keys, fresh counters.
+			k, err := handshake.SessionKeys(e.cfg.PSK, e.cfg.SessionID, e.cfg.ClientRand, a.ServerRand, true)
+			if err != nil {
+				return err
+			}
+			e.keys, e.serverRand = k, a.ServerRand
+			e.resetSessionLocked()
+			for _, l := range e.links {
+				l.helloAcked = false
+			}
+		}
+	}
+	return nil
 }
 
 // HandleDatagram processes one frame received from the network. `from` is
@@ -174,7 +257,21 @@ func (e *Engine) HandleDatagram(frame []byte, from PacketLink) error {
 	if h.SessionID != e.cfg.SessionID {
 		return ErrBadSession
 	}
-	h, pt, err := crypto.Open(e.keys.Recv, frame)
+	// Handshake frames use the handshake key and random nonces (no replay
+	// window: replaying one only repeats an idempotent answer). Everything
+	// else needs the session keys.
+	isHS := h.Type == proto.TypeHello || h.Type == proto.TypeHelloAck
+	e.mu.Lock()
+	keys := e.keys
+	e.mu.Unlock()
+	aead := e.hsKey
+	if !isHS {
+		if keys == nil {
+			return ErrBadFrame
+		}
+		aead = keys.Recv
+	}
+	h, pt, err := crypto.Open(aead, frame)
 	if err != nil {
 		return err
 	}
@@ -183,13 +280,19 @@ func (e *Engine) HandleDatagram(frame []byte, from PacketLink) error {
 	e.deliverMu.Lock()
 	defer e.deliverMu.Unlock()
 	e.mu.Lock()
-	if !e.replay.Accept(h.Seq) {
+	if isHS {
+		err = e.openHandshakeLocked(h.Type, pt)
+	} else if e.keys != keys {
+		err = ErrBadFrame // rekeyed while this frame was being opened
+	} else if !e.replay.Accept(h.Seq) {
+		err = ErrReplay
+	}
+	if err != nil {
 		e.mu.Unlock()
-		return ErrReplay
+		return err
 	}
 	var out []outFrame
 	var ready [][]byte
-	err = nil
 	switch h.Type {
 	case proto.TypeData:
 		var seq uint64
@@ -232,7 +335,8 @@ func (e *Engine) HandleDatagram(frame []byte, from PacketLink) error {
 	ls.recvAt = now
 	switch h.Type {
 	case proto.TypeHello:
-		out = e.controlLocked(ls, proto.TypeHelloAck, nil, now, out)
+		ack := handshake.HelloAck{ClientRand: e.cfg.ClientRand, ServerRand: e.serverRand}
+		out = e.helloLocked(ls, proto.TypeHelloAck, ack.Marshal(), now, out)
 	case proto.TypeHelloAck:
 		ls.helloAcked = true
 	case proto.TypeProbe:
@@ -272,7 +376,7 @@ func (e *Engine) SendPacket(ip []byte) error {
 	now := time.Now()
 	e.mu.Lock()
 	st, ls := e.statesLocked(now)
-	if _, ok := sched.Pick(st, len(ip)); !ok {
+	if _, ok := sched.Pick(st, len(ip)); !ok || e.keys == nil {
 		e.mu.Unlock()
 		return ErrNoLink
 	}
@@ -327,7 +431,7 @@ func (e *Engine) Run(ctx context.Context) {
 			}
 			pt := a.Marshal()
 			for _, l := range e.links {
-				if l.est.Alive(now) {
+				if l.est.Alive(now) && e.keys != nil {
 					out = e.controlLocked(l, proto.TypeAck, pt, now, out)
 				}
 			}
@@ -338,9 +442,11 @@ func (e *Engine) Run(ctx context.Context) {
 		if !now.Before(nextProbe) {
 			nextProbe = now.Add(probeInterval)
 			for _, l := range e.links {
-				if e.cfg.IsClient && !l.helloAcked {
-					out = e.controlLocked(l, proto.TypeHello, nil, now, out)
-				} else {
+				// A client link that has gone quiet says Hello again: if the
+				// server restarted, its HelloAck brings the new keys.
+				if e.cfg.IsClient && (!l.helloAcked || !l.est.Responsive(now)) {
+					out = e.helloLocked(l, proto.TypeHello, e.helloPayload(now), now, out)
+				} else if e.keys != nil {
 					out = e.controlLocked(l, proto.TypeProbe, proto.Probe{SentNanos: now.UnixNano()}.Marshal(), now, out)
 				}
 			}

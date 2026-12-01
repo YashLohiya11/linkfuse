@@ -71,11 +71,11 @@ func newBondedPair(t *testing.T, links []LinkSpec) *bonded {
 		return func(ip []byte) { _, _ = dev.Write([][]byte{append([]byte(nil), ip...)}, 0) }
 	}
 	psk := [32]byte{1, 2, 3}
-	c, err := engine.New(engine.Config{PSK: psk, SessionID: 99, IsClient: true, Deliver: write(cDev)})
+	c, err := engine.New(engine.Config{PSK: psk, SessionID: 99, IsClient: true, ClientRand: [16]byte{1}, Deliver: write(cDev)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := engine.New(engine.Config{PSK: psk, SessionID: 99, Deliver: write(sDev)})
+	s, err := engine.New(engine.Config{PSK: psk, SessionID: 99, ClientRand: [16]byte{1}, ServerRand: [16]byte{2}, Deliver: write(sDev)})
 	if err != nil {
 		t.Fatal(err)
 	}
