@@ -36,6 +36,13 @@ different name. Look for the closest match.
 10. Wait until the status turns green and says **Running** (1–3 minutes).
 11. On the instance page, find **Public IP address** and copy it.
 
+**If the instance shows no public IP** (the create wizard sometimes greys
+out the public IP switch when it creates the network for you):
+instance → **Networking** tab → click the VNIC under **Attached VNICs** →
+**IP administration** → **⋯** on the primary IP → **Edit** →
+**Public IP type: Ephemeral public IP** → **Update**. Ephemeral public IPs
+are free.
+
 ## Part 2: Open the LinkFuse port
 
 Oracle blocks all incoming traffic except SSH by default. LinkFuse uses
