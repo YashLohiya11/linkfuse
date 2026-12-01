@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,8 +48,9 @@ type Client struct {
 	dev tun.Device
 	eng *engine.Engine
 
-	mu    sync.Mutex
-	conns map[uint8]net.PacketConn
+	mu     sync.Mutex
+	conns  map[uint8]net.PacketConn
+	counts map[uint8]map[string]uint64 // datagrams per link: "raw" and each rejection reason
 
 	ipv6Dropped atomic.Uint64
 }
@@ -63,7 +65,7 @@ func New(cfg Config, dev tun.Device) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{cfg: cfg, dev: dev, conns: make(map[uint8]net.PacketConn)}
+	c := &Client{cfg: cfg, dev: dev, conns: make(map[uint8]net.PacketConn), counts: make(map[uint8]map[string]uint64)}
 	c.eng, err = engine.New(engine.Config{
 		PSK: cfg.PSK, SessionID: binary.BigEndian.Uint32(id[:]), IsClient: true, ClientRand: cr,
 		Deliver: func(ip []byte) { _ = tunio.Write(dev, ip) },
@@ -108,11 +110,25 @@ func (c *Client) readLoop(l Link, path connPath) {
 		if err != nil {
 			return // socket closed (link replaced or shutting down)
 		}
+		c.count(l.ID, "raw")
 		if u, ok := from.(*net.UDPAddr); !ok || !u.IP.Equal(c.cfg.Server.IP) || u.Port != c.cfg.Server.Port {
+			c.count(l.ID, "not-server")
 			continue // only the server talks to us
 		}
-		_ = c.eng.HandleDatagram(append([]byte(nil), buf[:n]...), path)
+		if err := c.eng.HandleDatagram(append([]byte(nil), buf[:n]...), path); err != nil {
+			c.count(l.ID, err.Error())
+		}
 	}
+}
+
+// count tallies datagrams per link and reason, for StatusLine.
+func (c *Client) count(link uint8, what string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.counts[link] == nil {
+		c.counts[link] = make(map[string]uint64)
+	}
+	c.counts[link][what]++
 }
 
 // outbound handles one packet the system sent into the tunnel.
@@ -162,8 +178,20 @@ func (c *Client) StatusLine() string {
 		if l.Alive {
 			state = "up"
 		}
-		s += fmt.Sprintf(" [link %d %s rtt=%v rate=%.1fMbit/s loss=%.0f%% sent=%dMB]",
-			l.ID, state, l.RTT.Round(time.Millisecond), l.RateBps*8/1e6, l.Loss*100, l.BytesSent>>20)
+		s += fmt.Sprintf(" [link %d %s rtt=%v rate=%.1fMbit/s loss=%.0f%% sent=%dMB tx=%d rx=%d",
+			l.ID, state, l.RTT.Round(time.Millisecond), l.RateBps*8/1e6, l.Loss*100, l.BytesSent>>20,
+			l.PacketsSent, l.PacketsRecv)
+		c.mu.Lock()
+		keys := make([]string, 0, len(c.counts[l.ID]))
+		for k := range c.counts[l.ID] {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			s += fmt.Sprintf(" %s=%d", k, c.counts[l.ID][k])
+		}
+		c.mu.Unlock()
+		s += "]"
 	}
 	return s
 }

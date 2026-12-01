@@ -275,3 +275,6 @@ func (e *Estimator) Alive(now time.Time) bool {
 
 // BytesSent returns the total bytes sent on this link.
 func (e *Estimator) BytesSent() uint64 { return e.bytesSent }
+
+// PacketsSent returns the total frames sent on this link.
+func (e *Estimator) PacketsSent() uint64 { return e.packetsSent }

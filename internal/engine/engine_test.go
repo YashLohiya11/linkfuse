@@ -397,6 +397,48 @@ func TestClientRecoversFromServerRestart(t *testing.T) {
 	}
 }
 
+// timedRecorder records when each frame was sent.
+type timedRecorder struct {
+	mu    sync.Mutex
+	times []time.Time
+}
+
+func (r *timedRecorder) Send([]byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.times = append(r.times, time.Now())
+	return nil
+}
+
+// On an idle link the periodic ack and probe must not go out back-to-back:
+// a carrier's policer dropped the second of two packets within ~2ms
+// (measured on the first real run), which looked like 33% loss.
+func TestControlFramesSpreadOut(t *testing.T) {
+	sc := srv
+	sc.Deliver = func([]byte) {}
+	s, err := New(sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &timedRecorder{}
+	if err := s.HandleDatagram(forgeHello(t, psk, cr), r); err != nil { // registers the link
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	s.Run(ctx)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.times) < 8 {
+		t.Fatalf("only %d frames in 400ms", len(r.times))
+	}
+	for i := 2; i < len(r.times); i++ { // [0] is the HelloAck reply
+		if gap := r.times[i].Sub(r.times[i-1]); gap < 10*time.Millisecond {
+			t.Fatalf("frames %d and %d only %v apart", i-1, i, gap)
+		}
+	}
+}
+
 func TestStatusShowsBothLinks(t *testing.T) {
 	c, _, _, _, cancel := newPair(t, 2)
 	defer cancel()

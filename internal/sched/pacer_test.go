@@ -5,6 +5,22 @@ import (
 	"time"
 )
 
+// A mobile carrier's policer dropped packets that followed another within
+// 2-5ms (measured on the first real run). On a slow link the pacer must
+// space every packet out instead of sending small bursts.
+func TestPacerNoBurstsOnSlowLinks(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	p := NewPacer()
+	p.rate = 312500 // 2.5 Mbit/s
+	if _, ok := p.Allow(1438, t0); !ok {
+		t.Fatal("first packet not allowed")
+	}
+	w, ok := p.Allow(1438, t0)
+	if ok || w < 4*time.Millisecond {
+		t.Fatalf("second packet allowed after %v (ok=%v); want about 4.6ms of spacing", w, ok)
+	}
+}
+
 func TestPacerStartupIgnoresAppLimited(t *testing.T) {
 	p := NewPacer()
 	p.SetRate(1e6, 0)

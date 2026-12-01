@@ -61,6 +61,8 @@ type LinkStatus struct {
 	RateBps   float64 // bytes/sec
 	Loss      float64
 	BytesSent uint64
+	// Frames sent on this link, and frames received and accepted on it.
+	PacketsSent, PacketsRecv uint64
 }
 
 type linkState struct {
@@ -404,7 +406,10 @@ func (e *Engine) SendPacket(ip []byte) error {
 // Run drives timers, pacing and acknowledgements until ctx is done.
 func (e *Engine) Run(ctx context.Context) {
 	now := time.Now()
-	nextAck, nextProbe := now, now
+	// Probes run half an interval out of phase with acks, so the two never
+	// leave back-to-back: some links' policers drop a packet that follows
+	// another within a few ms.
+	nextAck, nextProbe := now, now.Add(probeInterval/2)
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -529,7 +534,8 @@ func (e *Engine) Status() []LinkStatus {
 	st, ls := e.statesLocked(now)
 	out := make([]LinkStatus, len(st))
 	for i, s := range st {
-		out[i] = LinkStatus{ID: s.ID, Alive: ls[i].path != nil && ls[i].est.Alive(now), RTT: s.RTT, RateBps: s.Rate, Loss: s.Loss, BytesSent: ls[i].est.BytesSent()}
+		out[i] = LinkStatus{ID: s.ID, Alive: ls[i].path != nil && ls[i].est.Alive(now), RTT: s.RTT, RateBps: s.Rate, Loss: s.Loss, BytesSent: ls[i].est.BytesSent(),
+			PacketsSent: ls[i].est.PacketsSent(), PacketsRecv: ls[i].recvPackets}
 	}
 	return out
 }

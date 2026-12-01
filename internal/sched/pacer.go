@@ -91,7 +91,15 @@ func (p *Pacer) SetRate(measured float64, queueDelay time.Duration) {
 // Rate returns the current pacing rate in bytes/sec.
 func (p *Pacer) Rate() float64 { return p.rate }
 
-func (p *Pacer) burst() float64 { return max(p.rate*0.005, 3000) }
+// burst is how much may go out back-to-back: 5ms worth (timers, on Windows
+// especially, are too coarse to send a fast link's packets one by one), but
+// at least only one full packet. Some links (a mobile carrier's policer,
+// measured on the first real run) drop any packet that follows another
+// within a few ms; at their slow rates 5ms is one packet, so their packets
+// go out one at a time, evenly spaced.
+func (p *Pacer) burst() float64 { return max(p.rate*0.005, maxFrame) }
+
+const maxFrame = 1500 // bytes: the largest frame LinkFuse sends
 
 // Allow spends n bytes of tokens and returns (0, true) if they are
 // available; otherwise it returns how long until they will be, and false.

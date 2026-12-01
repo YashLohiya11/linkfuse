@@ -99,7 +99,7 @@ func TestPickUnknownRate(t *testing.T) {
 func TestPacer(t *testing.T) {
 	t0 := time.Unix(1000, 0)
 	p := NewPacer()
-	p.rate = 1e6 // burst 5000
+	p.rate = 1e6 // burst max(5ms, 1500 bytes) = 5000
 	if _, ok := p.Allow(5000, t0); !ok {
 		t.Fatal("burst not allowed")
 	}

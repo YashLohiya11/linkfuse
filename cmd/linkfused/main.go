@@ -99,8 +99,8 @@ func run(cfgPath string) error {
 				}
 				s := fmt.Sprintf("session %08x:", id)
 				for _, l := range links {
-					s += fmt.Sprintf(" [link %d alive=%v rtt=%v rate=%.1fMbit/s loss=%.0f%% sent=%dMB]",
-						l.ID, l.Alive, l.RTT.Round(time.Millisecond), l.RateBps*8/1e6, l.Loss*100, l.BytesSent>>20)
+					s += fmt.Sprintf(" [link %d alive=%v rtt=%v rate=%.1fMbit/s loss=%.0f%% sent=%dMB tx=%d rx=%d]",
+						l.ID, l.Alive, l.RTT.Round(time.Millisecond), l.RateBps*8/1e6, l.Loss*100, l.BytesSent>>20, l.PacketsSent, l.PacketsRecv)
 				}
 				log.Print(s)
 			}
