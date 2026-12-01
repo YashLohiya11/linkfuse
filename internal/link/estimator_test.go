@@ -29,6 +29,34 @@ func TestRTTEWMA(t *testing.T) {
 	}
 }
 
+func TestRTTVar(t *testing.T) {
+	e := NewEstimator(t0)
+	e.OnProbeReply(t0.UnixNano(), at(100))
+	if e.RTTVar() != 50*time.Millisecond {
+		t.Fatalf("first rttvar %v, want srtt/2", e.RTTVar())
+	}
+	e.OnProbeReply(at(100).UnixNano(), at(300)) // sample 200ms, srtt was 100ms
+	if e.RTTVar() != 62500*time.Microsecond {
+		t.Fatalf("rttvar %v, want 62.5ms", e.RTTVar())
+	}
+}
+
+func TestQueueDelay(t *testing.T) {
+	e := NewEstimator(t0)
+	if e.QueueDelay() != 0 {
+		t.Fatal("queue delay before samples")
+	}
+	e.OnProbeReply(at(0).UnixNano(), at(40))    // 40ms: the floor
+	e.OnProbeReply(at(100).UnixNano(), at(190)) // 90ms: 50ms of queue
+	if e.QueueDelay() != 50*time.Millisecond {
+		t.Fatalf("queue delay %v, want 50ms", e.QueueDelay())
+	}
+	e.OnProbeReply(at(200).UnixNano(), at(245)) // 45ms
+	if e.QueueDelay() != 5*time.Millisecond {
+		t.Fatalf("queue delay %v, want 5ms", e.QueueDelay())
+	}
+}
+
 func TestRTTZeroSampleCounts(t *testing.T) {
 	e := NewEstimator(t0)
 	e.OnProbeReply(t0.UnixNano(), t0) // below clock resolution
@@ -42,22 +70,41 @@ func TestRateFromAcks(t *testing.T) {
 	if e.Rate() != 0 {
 		t.Fatal("rate before acks")
 	}
-	e.OnAck(proto.AckEntry{Bytes: 0}, at(0))
-	e.OnAck(proto.AckEntry{Bytes: 125000}, at(100))
-	e.OnAck(proto.AckEntry{Bytes: 187500}, at(200))
+	e.OnAck(ack(0, 0), at(0))
+	e.OnAck(ack(125000, 100), at(100))
+	e.OnAck(ack(187500, 200), at(200))
 	if !near(e.Rate(), 1250000, 1) {
 		t.Fatalf("rate %v", e.Rate())
 	}
 }
 
+// ack builds an entry whose last frame reached the peer at peerMs.
+func ack(bytes uint64, peerMs float64) proto.AckEntry {
+	return proto.AckEntry{Bytes: bytes, RecvNanos: at(peerMs).UnixNano()}
+}
+
 func TestRateWindowExpires(t *testing.T) {
 	e := NewEstimator(t0)
-	e.OnAck(proto.AckEntry{Bytes: 0}, at(0))
-	e.OnAck(proto.AckEntry{Bytes: 125000}, at(100))
-	e.OnAck(proto.AckEntry{Bytes: 187500}, at(200))
-	e.OnAck(proto.AckEntry{Bytes: 250000}, at(1500))
-	if !near(e.Rate(), 62500/1.3, 1) {
+	e.OnAck(ack(0, 0), at(0))
+	e.OnAck(ack(125000, 100), at(100))
+	e.OnAck(ack(187500, 200), at(200))
+	if !near(e.Rate(), 1250000, 1) {
 		t.Fatalf("rate %v", e.Rate())
+	}
+	e.OnAck(ack(250000, 6500), at(6500)) // old samples now > 5s old
+	if !near(e.Rate(), 62500/6.3, 1) {
+		t.Fatalf("rate %v", e.Rate())
+	}
+}
+
+func TestRateUsesPeerTime(t *testing.T) {
+	e := NewEstimator(t0)
+	// The peer received 125000 bytes over 100ms of its own time, but the
+	// acks reached us bunched 30ms apart: the rate is still 1.25 MB/s.
+	e.OnAck(ack(0, 0), at(70))
+	e.OnAck(ack(125000, 100), at(100))
+	if !near(e.Rate(), 1250000, 1) {
+		t.Fatalf("rate %v, want 1.25e6 from peer timestamps", e.Rate())
 	}
 }
 
@@ -110,6 +157,45 @@ func TestAlive(t *testing.T) {
 	}
 	if e.Alive(at(1010)) {
 		t.Fatal("alive at 1.01s")
+	}
+}
+
+func TestResponsive(t *testing.T) {
+	e := NewEstimator(t0)
+	if e.Responsive(t0) {
+		t.Fatal("responsive before any frame")
+	}
+	e.OnProbeReply(at(0).UnixNano(), at(40)) // srtt 40ms, rttvar 20ms -> 2*40+4*20 = 160 -> floor 200
+	e.OnReceived(at(40))
+	if !e.Responsive(at(239)) {
+		t.Fatal("not responsive 199ms after the last frame")
+	}
+	if e.Responsive(at(241)) {
+		t.Fatal("still responsive 201ms after the last frame")
+	}
+	if !e.Alive(at(241)) {
+		t.Fatal("silent for 0.2s must not count as down yet")
+	}
+}
+
+func TestSeasoned(t *testing.T) {
+	e := NewEstimator(t0)
+	if e.Seasoned(t0) {
+		t.Fatal("seasoned before any frame")
+	}
+	e.OnReceived(at(0))
+	e.OnReceived(at(400))
+	if e.Seasoned(at(400)) {
+		t.Fatal("seasoned after 0.4s")
+	}
+	e.OnReceived(at(500))
+	if !e.Seasoned(at(500)) {
+		t.Fatal("not seasoned after 0.5s")
+	}
+	// Down for over a second, then back: probation starts again.
+	e.OnReceived(at(2000))
+	if e.Seasoned(at(2000)) {
+		t.Fatal("still seasoned after coming back from dead")
 	}
 }
 

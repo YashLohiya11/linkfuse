@@ -62,6 +62,33 @@ func TestPickDropsLossy(t *testing.T) {
 	}
 }
 
+func TestPickSkipsUnknownRTT(t *testing.T) {
+	l := []LinkState{{ID: 0, RTT: 40 * ms, Rate: 1.25e6, Queued: 500000, Alive: true}, {ID: 1, Alive: true}}
+	if pick(t, l) != 0 {
+		t.Fatal("used a link with no RTT sample while another has one")
+	}
+}
+
+func TestPickSkipsNewLinks(t *testing.T) {
+	l := []LinkState{
+		{ID: 0, RTT: 40 * ms, Rate: 1.25e6, Queued: 500000, Alive: true},
+		{ID: 1, RTT: 20 * ms, Rate: 1.875e6, Alive: true, New: true},
+	}
+	if pick(t, l) != 0 {
+		t.Fatal("used a link still on probation while a seasoned link exists")
+	}
+}
+
+func TestPickAllNewUsesOnlyBest(t *testing.T) {
+	l := []LinkState{
+		{ID: 0, RTT: 40 * ms, Alive: true, New: true},
+		{ID: 1, RTT: 20 * ms, Alive: true, New: true, Queued: 900000},
+	}
+	if pick(t, l) != 1 {
+		t.Fatal("all links new: want only the lowest-RTT link, however busy")
+	}
+}
+
 func TestPickUnknownRate(t *testing.T) {
 	l := []LinkState{{ID: 0, Alive: true}, {ID: 1, Alive: true}}
 	if pick(t, l) != 0 {
@@ -72,7 +99,7 @@ func TestPickUnknownRate(t *testing.T) {
 func TestPacer(t *testing.T) {
 	t0 := time.Unix(1000, 0)
 	p := NewPacer()
-	p.SetRate(1e6 / 1.25) // pacing rate 1e6 B/s, burst 5000
+	p.rate = 1e6 // burst 5000
 	if _, ok := p.Allow(5000, t0); !ok {
 		t.Fatal("burst not allowed")
 	}
@@ -88,7 +115,7 @@ func TestPacer(t *testing.T) {
 func TestPacerWaitDoesNotSpend(t *testing.T) {
 	t0 := time.Unix(1000, 0)
 	p := NewPacer()
-	p.SetRate(1e6 / 1.25)
+	p.rate = 1e6
 	if w, ok := p.Wait(5000, t0); !ok || w != 0 {
 		t.Fatalf("wait %v ok %v", w, ok)
 	}
@@ -102,8 +129,8 @@ func TestPacerWaitDoesNotSpend(t *testing.T) {
 
 func TestPacerMinRate(t *testing.T) {
 	p := NewPacer()
-	p.SetRate(0)
-	if p.Rate() != MinRate*1.25 {
+	p.SetRate(0, 0)
+	if p.Rate() != MinRate*startupGain {
 		t.Fatalf("rate %v", p.Rate())
 	}
 }

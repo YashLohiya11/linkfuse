@@ -53,7 +53,13 @@ func TestGapExpires(t *testing.T) {
 	}
 	eq(t, b.Expire(t0.Add(19*time.Millisecond), 20*time.Millisecond))
 	eq(t, b.Expire(t0.Add(20*time.Millisecond), 20*time.Millisecond), 3)
-	eq(t, b.Push(2, p(2), t0.Add(30*time.Millisecond)))
+	// A skipped packet that turns up late is still delivered (once): TCP
+	// copes with reordering far better than with loss.
+	eq(t, b.Push(2, p(2), t0.Add(30*time.Millisecond)), 2)
+	eq(t, b.Push(2, p(2), t0.Add(31*time.Millisecond)))
+	if b.Skipped() != 1 || b.Late() != 1 {
+		t.Fatalf("skipped %d late %d, want 1 1", b.Skipped(), b.Late())
+	}
 	if _, ok := b.Deadline(20 * time.Millisecond); ok {
 		t.Fatal("empty buffer has a deadline")
 	}

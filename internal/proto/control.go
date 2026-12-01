@@ -3,10 +3,14 @@ package proto
 import "encoding/binary"
 
 // AckEntry reports the peer's cumulative receive counters for one link.
+// RecvNanos is the peer's clock when the last counted frame arrived, so the
+// sender can measure delivery rate in the receiver's time, free of the
+// jitter the ack itself picks up on the way back.
 type AckEntry struct {
-	LinkID  uint8
-	Bytes   uint64
-	Packets uint64
+	LinkID    uint8
+	Bytes     uint64
+	Packets   uint64
+	RecvNanos int64
 }
 
 // Ack is the payload of an Ack frame.
@@ -14,9 +18,9 @@ type Ack struct {
 	Entries []AckEntry
 }
 
-const ackEntryLen = 17
+const ackEntryLen = 25
 
-// Marshal encodes the Ack as count(1) followed by 17 bytes per entry.
+// Marshal encodes the Ack as count(1) followed by 25 bytes per entry.
 func (a Ack) Marshal() []byte {
 	b := make([]byte, 1+ackEntryLen*len(a.Entries))
 	b[0] = byte(len(a.Entries))
@@ -25,6 +29,7 @@ func (a Ack) Marshal() []byte {
 		b[o] = e.LinkID
 		binary.BigEndian.PutUint64(b[o+1:], e.Bytes)
 		binary.BigEndian.PutUint64(b[o+9:], e.Packets)
+		binary.BigEndian.PutUint64(b[o+17:], uint64(e.RecvNanos))
 	}
 	return b
 }
@@ -42,9 +47,10 @@ func UnmarshalAck(b []byte) (Ack, error) {
 	for i := range a.Entries {
 		o := 1 + i*ackEntryLen
 		a.Entries[i] = AckEntry{
-			LinkID:  b[o],
-			Bytes:   binary.BigEndian.Uint64(b[o+1:]),
-			Packets: binary.BigEndian.Uint64(b[o+9:]),
+			LinkID:    b[o],
+			Bytes:     binary.BigEndian.Uint64(b[o+1:]),
+			Packets:   binary.BigEndian.Uint64(b[o+9:]),
+			RecvNanos: int64(binary.BigEndian.Uint64(b[o+17:])),
 		}
 	}
 	return a, nil

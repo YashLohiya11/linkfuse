@@ -30,7 +30,7 @@ func TestParseHeaderShort(t *testing.T) {
 }
 
 func TestAckRoundTrip(t *testing.T) {
-	a := Ack{Entries: []AckEntry{{0, 12345, 10}, {1, 999999, 800}}}
+	a := Ack{Entries: []AckEntry{{0, 12345, 10, -1}, {1, 999999, 800, 1 << 61}}}
 	b := a.Marshal()
 	got, err := UnmarshalAck(b)
 	if err != nil {

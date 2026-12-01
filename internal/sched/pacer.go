@@ -2,25 +2,83 @@ package sched
 
 import "time"
 
-const pacingGain = 1.25
+// Pacing gains, in the style of BBR. During startup the pacer sends at
+// startupGain Ã— the measured rate to find the link's capacity fast, then
+// drains the queue that built up. After that it cycles: one interval
+// probing above the rate, one draining below it, then six at the rate. Sending mostly at the measured rate keeps the
+// link's own queue short, so a full link pushes overflow onto the others.
+const (
+	startupGain   = 2.0
+	startupGrowth = 1.1  // startup ends when the rate stops growing this much...
+	startupStalls = 3    // ...for this many busy updates in a row
+	drainGain     = 0.75 // then this gain drains the queue startup built...
+	drainSteps    = 3    // ...for this many updates
+
+	startupMaxQueue = 10 * time.Millisecond // startup ends once this much queue builds
+	maxQueue        = 30 * time.Millisecond // above this, skip probing and drain
+)
+
+var cycleGains = [...]float64{1.25, 0.85, 1, 1, 1, 1, 1, 1}
 
 // Pacer is a token bucket that limits how fast one link sends.
+// SetRate is called once per ack interval with the measured delivery rate.
 type Pacer struct {
 	rate   float64 // bytes/sec
 	tokens float64
 	last   time.Time
+
+	startup bool
+	best    float64
+	stalls  int
+	drain   int
+	phase   int
+	limited bool // the pacer held a packet back since the last SetRate
 }
 
-// NewPacer returns a pacer at the starting rate (1.25 × MinRate).
+// NewPacer returns a pacer in startup at startupGain Ã— MinRate.
 func NewPacer() *Pacer {
-	p := &Pacer{}
-	p.SetRate(0)
+	p := &Pacer{startup: true}
+	p.rate = startupGain * MinRate
 	return p
 }
 
-// SetRate sets the pacing rate to 1.25 × max(measured, MinRate).
-func (p *Pacer) SetRate(measured float64) {
-	p.rate = pacingGain * max(measured, MinRate)
+// SetRate updates the pacing rate from the measured delivery rate and the
+// link's current queueing delay (latest RTT minus the lowest recent RTT).
+func (p *Pacer) SetRate(measured float64, queueDelay time.Duration) {
+	base := max(measured, MinRate)
+	limited := p.limited
+	p.limited = false
+	if p.startup {
+		// The rate only "stopped growing" if the link was busy; when the
+		// sender has little to send (TCP slow start), that says nothing.
+		// A growing queue means the link is full, whatever the rate says.
+		if measured >= p.best*startupGrowth && measured > 0 {
+			p.best, p.stalls = measured, 0
+		} else if limited {
+			p.stalls++
+		}
+		if limited && queueDelay > startupMaxQueue {
+			p.stalls = startupStalls
+		}
+		if p.stalls < startupStalls {
+			p.rate = startupGain * base
+			return
+		}
+		p.startup = false
+		p.drain = drainSteps
+		p.phase = -1
+	}
+	if p.drain > 0 {
+		p.drain--
+		p.rate = drainGain * base
+		return
+	}
+	p.phase = (p.phase + 1) % len(cycleGains)
+	gain := cycleGains[p.phase]
+	if queueDelay > maxQueue && gain > 1 {
+		gain = cycleGains[1] // a queue is already standing: drain, don't probe
+	}
+	p.rate = gain * base
 }
 
 // Rate returns the current pacing rate in bytes/sec.
@@ -42,10 +100,8 @@ func (p *Pacer) Allow(n int, now time.Time) (time.Duration, bool) {
 func (p *Pacer) Wait(n int, now time.Time) (time.Duration, bool) {
 	if p.last.IsZero() {
 		p.tokens = p.burst() // a fresh bucket starts full at the current rate
-	} else {
-		if dt := now.Sub(p.last).Seconds(); dt > 0 {
-			p.tokens = min(p.burst(), p.tokens+p.rate*dt)
-		}
+	} else if dt := now.Sub(p.last).Seconds(); dt > 0 {
+		p.tokens = min(p.burst(), p.tokens+p.rate*dt)
 	}
 	p.last = now
 	need := float64(n)
@@ -53,6 +109,7 @@ func (p *Pacer) Wait(n int, now time.Time) (time.Duration, bool) {
 	if p.tokens+eps >= need {
 		return 0, true
 	}
+	p.limited = true
 	wait := (need - p.tokens) / p.rate
 	return time.Duration(wait * float64(time.Second)), false
 }

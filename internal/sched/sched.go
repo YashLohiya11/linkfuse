@@ -19,21 +19,54 @@ type LinkState struct {
 	Queued int     // bytes waiting in this link's send queue
 	Loss   float64
 	Alive  bool
+	New    bool // on probation: up too briefly for its loss to be known
 }
 
 // Pick returns the index of the link where a packet of `size` bytes is
 // expected to arrive first, or false if no link is usable.
+//
+// Links are filtered first, so one bad link cannot make bonding slower
+// than the best link alone:
+//   - links on probation are skipped while a seasoned link exists; when
+//     every link is new (session start), only the single best one is used;
+//   - links with no RTT sample are skipped while a measured one exists;
+//   - links losing LossCutoff or more are skipped while a better one exists.
 func Pick(links []LinkState, size int) (int, bool) {
-	haveGood := false
+	haveSeasoned, haveRTT := false, false
 	for _, l := range links {
-		if l.Alive && l.Loss < LossCutoff {
-			haveGood = true
-			break
+		if l.Alive && !l.New {
+			haveSeasoned = true
+		}
+		if l.Alive && l.RTT > 0 {
+			haveRTT = true
 		}
 	}
+	usable := func(l LinkState) bool {
+		return l.Alive && (!haveSeasoned || !l.New) && (!haveRTT || l.RTT > 0)
+	}
+	haveGood := false
+	for _, l := range links {
+		if usable(l) && l.Loss < LossCutoff {
+			haveGood = true
+		}
+	}
+	eligible := func(l LinkState) bool { return usable(l) && (!haveGood || l.Loss < LossCutoff) }
+
+	if !haveSeasoned {
+		// Session start: one link only, the lowest RTT (then lowest ID).
+		best := -1
+		for i, l := range links {
+			if eligible(l) && (best < 0 || l.RTT < links[best].RTT ||
+				(l.RTT == links[best].RTT && l.ID < links[best].ID)) {
+				best = i
+			}
+		}
+		return best, best >= 0
+	}
+
 	best, bestT := -1, 0.0
 	for i, l := range links {
-		if !l.Alive || (haveGood && l.Loss >= LossCutoff) {
+		if !eligible(l) {
 			continue
 		}
 		rate := max(l.Rate, MinRate)

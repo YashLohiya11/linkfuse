@@ -20,9 +20,11 @@ import (
 
 const (
 	ackInterval   = 50 * time.Millisecond
-	probeInterval = 250 * time.Millisecond
-	maxQueue      = 256  // frames per link
-	reorderCap    = 4096 // packets
+	probeInterval = 50 * time.Millisecond  // fast RTT signal for pacing and reordering
+	maxQueue      = 256                    // shared send queue limit, packets: at most...
+	minQueue      = 64                     // ...at least...
+	queueTime     = 150 * time.Millisecond // ...otherwise this long at the pacing rate
+	reorderCap    = 4096                   // packets
 )
 
 var (
@@ -64,7 +66,14 @@ type linkState struct {
 	pacer       *sched.Pacer
 	recvBytes   uint64
 	recvPackets uint64
+	recvAt      time.Time // when the last counted frame arrived
 	helloAcked  bool
+}
+
+type pendingPkt struct {
+	seq uint64
+	ip  []byte
+	at  time.Time // when it was queued
 }
 
 type outFrame struct {
@@ -79,14 +88,15 @@ type Engine struct {
 
 	deliverMu sync.Mutex // serializes Deliver so packets leave in order
 
-	mu      sync.Mutex
-	sendSeq uint64
-	dataSeq uint64
-	replay  crypto.ReplayWindow
-	reorder *reorder.Buffer
-	links   map[uint8]*linkState
-	pending [][]byte // IP packets waiting for a link, in app order
-	wake    chan struct{}
+	mu         sync.Mutex
+	sendSeq    uint64
+	dataSeq    uint64
+	replay     crypto.ReplayWindow
+	reorder    *reorder.Buffer
+	links      map[uint8]*linkState
+	pending    []pendingPkt // IP packets waiting for a link, in app order
+	queueDrops uint64
+	wake       chan struct{}
 }
 
 // New creates an engine for one session.
@@ -220,6 +230,7 @@ func (e *Engine) HandleDatagram(frame []byte, from PacketLink) error {
 	ls.est.OnReceived(now)
 	ls.recvBytes += uint64(len(frame))
 	ls.recvPackets++
+	ls.recvAt = now
 	switch h.Type {
 	case proto.TypeHello:
 		out = e.controlLocked(ls, proto.TypeHelloAck, nil, now, out)
@@ -247,7 +258,7 @@ func (e *Engine) statesLocked(now time.Time) ([]sched.LinkState, []*linkState) {
 		l := e.links[uint8(id)]
 		st = append(st, sched.LinkState{
 			ID: l.id, RTT: l.est.RTT(), Rate: l.est.Rate(),
-			Loss: l.est.Loss(), Alive: l.path != nil && l.est.Alive(now),
+			Loss: l.est.Loss(), Alive: l.path != nil && l.est.Responsive(now), New: !l.est.Seasoned(now),
 		})
 		ls = append(ls, l)
 	}
@@ -261,18 +272,20 @@ func (e *Engine) SendPacket(ip []byte) error {
 	}
 	now := time.Now()
 	e.mu.Lock()
-	st, _ := e.statesLocked(now)
+	st, ls := e.statesLocked(now)
 	if _, ok := sched.Pick(st, len(ip)); !ok {
 		e.mu.Unlock()
 		return ErrNoLink
 	}
-	if len(e.pending) >= maxQueue {
+	if len(e.pending) >= queueLimit(st, ls) {
+		e.queueDrops++
 		e.mu.Unlock()
 		return ErrQueueFull
 	}
-	// One shared queue: Run picks the link for the head packet when a link
-	// can send, so data order is app order and only path delay reorders it.
-	e.pending = append(e.pending, append([]byte(nil), ip...))
+	// One shared queue in app order; the data seq is the app order. Run
+	// sends each packet on the link where it is predicted to arrive first.
+	e.dataSeq++
+	e.pending = append(e.pending, pendingPkt{seq: e.dataSeq, ip: append([]byte(nil), ip...), at: now})
 	e.mu.Unlock()
 	select {
 	case e.wake <- struct{}{}:
@@ -294,35 +307,11 @@ func (e *Engine) Run(ctx context.Context) {
 		e.mu.Lock()
 		next := now.Add(time.Second)
 
-		// Send queued data: the head packet goes on the link where it is
-		// expected to arrive first, counting each link's pacing wait as
-		// bytes already queued on it. If that link must wait, everything waits.
-		for len(e.pending) > 0 {
-			ip := e.pending[0]
-			n := dataFrameLen(len(ip))
-			st, ls := e.statesLocked(now)
-			waits := make([]time.Duration, len(ls))
-			for i, l := range ls {
-				waits[i], _ = l.pacer.Wait(n, now)
-				st[i].Queued = int(waits[i].Seconds() * max(st[i].Rate, sched.MinRate))
-			}
-			i, ok := sched.Pick(st, n)
-			if !ok {
-				e.pending = nil // no live link: drop, TCP inside resends
-				break
-			}
-			if waits[i] > 0 {
-				next = minTime(next, now.Add(waits[i]))
-				break
-			}
-			l := ls[i]
-			l.pacer.Allow(n, now)
-			e.pending[0] = nil
-			e.pending = e.pending[1:]
-			e.dataSeq++
-			f := e.sealLocked(proto.TypeData, l.id, proto.PutData(nil, e.dataSeq, ip))
-			l.est.OnSent(len(f), now)
-			out = append(out, outFrame{l.path, f})
+		// Send queued data.
+		var wait time.Duration
+		out, wait = e.sendPendingLocked(now, out)
+		if wait > 0 {
+			next = minTime(next, now.Add(wait))
 		}
 
 		// Acks (and pacer updates) every ackInterval.
@@ -330,8 +319,8 @@ func (e *Engine) Run(ctx context.Context) {
 			nextAck = now.Add(ackInterval)
 			var a proto.Ack
 			for _, l := range e.links {
-				l.pacer.SetRate(l.est.Rate())
-				a.Entries = append(a.Entries, proto.AckEntry{LinkID: l.id, Bytes: l.recvBytes, Packets: l.recvPackets})
+				l.pacer.SetRate(l.est.Rate(), l.est.QueueDelay())
+				a.Entries = append(a.Entries, proto.AckEntry{LinkID: l.id, Bytes: l.recvBytes, Packets: l.recvPackets, RecvNanos: l.recvAt.UnixNano()})
 			}
 			pt := a.Marshal()
 			for _, l := range e.links {
@@ -356,9 +345,9 @@ func (e *Engine) Run(ctx context.Context) {
 		next = minTime(next, nextProbe)
 
 		// Give up on gaps that have waited too long.
-		wait := reorder.WaitFor(e.rttSpreadLocked(now))
-		ready := e.reorder.Expire(now, wait)
-		if d, ok := e.reorder.Deadline(wait); ok {
+		gapWait := reorder.WaitFor(e.rttSpreadLocked(now))
+		ready := e.reorder.Expire(now, gapWait)
+		if d, ok := e.reorder.Deadline(gapWait); ok {
 			next = minTime(next, d)
 		}
 		e.mu.Unlock()
@@ -387,8 +376,12 @@ func (e *Engine) Run(ctx context.Context) {
 	}
 }
 
+// rttSpreadLocked is how much later than the fastest link a packet may
+// reasonably arrive: the RTT gap between live links plus 4ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â the largest RTT
+// variation, halved to one-way delay... but kept as a full RTT gap since
+// the probes cannot split it into directions.
 func (e *Engine) rttSpreadLocked(now time.Time) time.Duration {
-	var lo, hi time.Duration
+	var lo, hi, jitter time.Duration
 	first := true
 	for _, l := range e.links {
 		r := l.est.RTT()
@@ -399,8 +392,24 @@ func (e *Engine) rttSpreadLocked(now time.Time) time.Duration {
 			lo, hi, first = r, r, false
 		}
 		lo, hi = min(lo, r), max(hi, r)
+		jitter = max(jitter, l.est.RTTVar())
 	}
-	return hi - lo
+	return hi - lo + 4*jitter
+}
+
+// SessionStats counts session-wide events.
+type SessionStats struct {
+	ReorderSkipped uint64 // packets given up on (never arrived in time)
+	ReorderLate    uint64 // packets that arrived after being given up on
+	Pending        int    // packets waiting in the send queue
+	QueueDrops     uint64 // packets refused because the send queue was full
+}
+
+// Stats returns session-wide counters.
+func (e *Engine) Stats() SessionStats {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return SessionStats{ReorderSkipped: e.reorder.Skipped(), ReorderLate: e.reorder.Late(), Pending: len(e.pending), QueueDrops: e.queueDrops}
 }
 
 // Status returns a snapshot of every link, ordered by ID.
@@ -411,9 +420,92 @@ func (e *Engine) Status() []LinkStatus {
 	st, ls := e.statesLocked(now)
 	out := make([]LinkStatus, len(st))
 	for i, s := range st {
-		out[i] = LinkStatus{ID: s.ID, Alive: s.Alive, RTT: s.RTT, RateBps: s.Rate, Loss: s.Loss, BytesSent: ls[i].est.BytesSent()}
+		out[i] = LinkStatus{ID: s.ID, Alive: ls[i].path != nil && ls[i].est.Alive(now), RTT: s.RTT, RateBps: s.Rate, Loss: s.Loss, BytesSent: ls[i].est.BytesSent()}
 	}
 	return out
+}
+
+// sendPendingLocked sends what it can from the shared queue and returns
+// how long until it can send more (0 if nothing is waiting).
+//
+// Scheduling is earliest-arrival over the whole backlog: walking the queue
+// in order, each packet is assigned to the link where it would arrive
+// first, given what is already assigned to each link (its pacer wait plus
+// the bytes assigned ahead of it, at its pacing rate) and half its RTT. A
+// link sends the first packet assigned to it as soon as its pacer allows.
+// So a slow link takes the packets the fast link could only deliver later,
+// and packets on different links arrive close to their data order.
+func (e *Engine) sendPendingLocked(now time.Time, out []outFrame) ([]outFrame, time.Duration) {
+	for len(e.pending) > 0 {
+		st, ls := e.statesLocked(now)
+		if _, ok := sched.Pick(st, 0); !ok {
+			e.pending = nil // no live link: drop, TCP inside resends
+			return out, 0
+		}
+		n0 := dataFrameLen(len(e.pending[0].ip))
+		ahead := make([]float64, len(ls)) // seconds of work assigned to each link
+		waits := make([]time.Duration, len(ls))
+		taken := make([]bool, len(ls))
+		for i, l := range ls {
+			waits[i], _ = l.pacer.Wait(n0, now)
+			st[i].Rate = l.pacer.Rate()
+			ahead[i] = waits[i].Seconds()
+		}
+		sent, remaining := false, 0
+		for i := range ls {
+			if st[i].Alive {
+				remaining++
+			}
+		}
+		for k := 0; k < len(e.pending) && remaining > 0; k++ {
+			p := e.pending[k]
+			n := dataFrameLen(len(p.ip))
+			for i := range st {
+				st[i].Queued = int(ahead[i] * st[i].Rate)
+			}
+			j, _ := sched.Pick(st, n)
+			if !taken[j] {
+				taken[j] = true
+				remaining--
+				if waits[j] == 0 {
+					e.pending = append(e.pending[:k], e.pending[k+1:]...)
+					l := ls[j]
+					l.pacer.Allow(n, now)
+					f := e.sealLocked(proto.TypeData, l.id, proto.PutData(nil, p.seq, p.ip))
+					l.est.OnSent(len(f), now)
+					out = append(out, outFrame{l.path, f})
+					sent = true
+					break
+				}
+			}
+			ahead[j] += float64(n) / st[j].Rate
+		}
+		if !sent {
+			var w time.Duration
+			for i, t := range taken {
+				if t && (w == 0 || waits[i] < w) {
+					w = waits[i]
+				}
+			}
+			return out, max(w, time.Microsecond)
+		}
+	}
+	return out, 0
+}
+
+// queueLimit sizes the shared send queue to about queueTime at the live
+// links' pacing rates, between minQueue and maxQueue packets. A fixed
+// count is far deeper (in time) on a slow link: TCP overfills it and then
+// loses a whole burst at once, which stalls it.
+func queueLimit(st []sched.LinkState, ls []*linkState) int {
+	var rate float64
+	for i, l := range ls {
+		if st[i].Alive {
+			rate += l.pacer.Rate()
+		}
+	}
+	n := int(rate * queueTime.Seconds() / float64(dataFrameLen(proto.MaxIPPacket)))
+	return min(max(n, minQueue), maxQueue)
 }
 
 // dataFrameLen is the on-wire size of a Data frame carrying n IP bytes.
