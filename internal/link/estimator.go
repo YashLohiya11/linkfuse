@@ -54,7 +54,7 @@ type ackSample struct {
 type Estimator struct {
 	srtt    time.Duration
 	rttvar  time.Duration
-	lastRTT time.Duration
+	qrtt    time.Duration // fast-moving RTT average (1/4 per sample) for the queue signal
 	rttHist []rttSample
 
 	bytesSent   uint64
@@ -129,7 +129,11 @@ func (e *Estimator) OnProbeReply(sentNanos int64, now time.Time) {
 	// A reply cannot take zero time; 0 only means the clock is coarser than
 	// the RTT (common on Windows). Keep it positive so 0 still means "none".
 	s = max(s, time.Microsecond)
-	e.lastRTT = s
+	if e.qrtt == 0 {
+		e.qrtt = s
+	} else {
+		e.qrtt += (s - e.qrtt) / 4
+	}
 	e.rttHist = append(e.rttHist, rttSample{now, s})
 	i := 0
 	for i < len(e.rttHist)-1 && now.Sub(e.rttHist[i].at) > minRTTWindow {
@@ -148,8 +152,11 @@ func (e *Estimator) OnProbeReply(sentNanos int64, now time.Time) {
 	}
 }
 
-// QueueDelay is how much the latest RTT sample exceeds the lowest one in
-// the last 10s: roughly how long packets now wait in the link's queue.
+// QueueDelay estimates how long packets now wait in the link's queue: how
+// far the recent RTT average sits above the lowest RTT of the last 10s,
+// minus the link's normal RTT variation. Real Wi-Fi and mobile links
+// jitter by tens of milliseconds without any queue; subtracting RTTVar
+// keeps that from looking like congestion.
 func (e *Estimator) QueueDelay() time.Duration {
 	if len(e.rttHist) == 0 {
 		return 0
@@ -158,7 +165,7 @@ func (e *Estimator) QueueDelay() time.Duration {
 	for _, s := range e.rttHist {
 		lo = min(lo, s.rtt)
 	}
-	return e.lastRTT - lo
+	return max(0, e.qrtt-lo-e.rttvar)
 }
 
 // RTTVar returns the RTT variation (RFC 6298), or 0 before the first sample.
@@ -200,7 +207,10 @@ func (e *Estimator) OnAck(a proto.AckEntry, now time.Time) {
 	e.rates = e.rates[i:]
 	cut := now.Add(-window)
 
-	cur := ackSample{at: now, peer: a.Packets, sentRef: e.sentAsOf(now.Add(-e.srtt))}
+	// Only packets sent longer ago than SRTT + 4×RTTVar (like TCP's
+	// retransmit timer) can count as lost; on a jittery link, packets sent
+	// one average RTT ago are often just late.
+	cur := ackSample{at: now, peer: a.Packets, sentRef: e.sentAsOf(now.Add(-(e.srtt + 4*e.rttvar)))}
 	base := ackSample{at: e.createdAt}
 	j := -1
 	for k, s := range e.acks {

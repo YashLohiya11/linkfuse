@@ -4,10 +4,45 @@ Combine two internet connections (for example home Wi‑Fi and a phone
 hotspot) into one faster connection, the way Speedify does. It's free and
 open source, and you host the relay yourself on a free Oracle Cloud VM.
 
-> **Status: the bonding engine works in simulation; the real tunnel is next.**
-> There is no app to install yet. See the
-> [design](docs/superpowers/specs/2026-12-01-linkfuse-design.md) and the
-> [plan for the engine](docs/superpowers/plans/2026-12-01-bonding-core.md).
+> **Status: the tunnel works end to end on real links; real-world tuning
+> continues.** See the [design](docs/superpowers/specs/2026-12-01-linkfuse-design.md)
+> and the plans for the [engine](docs/superpowers/plans/2026-12-01-bonding-core.md)
+> and the [real tunnel](docs/superpowers/plans/2026-12-01-real-tunnel.md).
+
+## Using it
+
+1. **Server** (a free Oracle Cloud VM, see [docs/oracle-setup.md](docs/oracle-setup.md)):
+   build `linkfused` for Linux, copy it and `scripts/install-server.sh` to the
+   server, and run `sudo ./install-server.sh ./linkfused-linux-amd64`. It
+   prints your `client.json`; keep it secret.
+2. **Laptop** (Windows 10/11): put `linkfuse.exe`, `client.json` and
+   `wintun.dll` (from [wintun.net](https://www.wintun.net), amd64) in one
+   folder. In an **administrator** PowerShell there, run `.\linkfuse.exe up`.
+   Every connected adapter with internet (Wi‑Fi, USB tether, Ethernet)
+   becomes a link. Ctrl+C stops it and removes everything it added.
+3. `.\linkfuse.exe status` shows the links; `.\linkfuse.exe down` cleans up
+   after a crash.
+
+## First real run (2026-12-01)
+
+Laptop in India with home Wi‑Fi and a phone on USB tethering, server on an
+Oracle Always Free VM in Mumbai, 25 MB downloads from Cloudflare:
+
+| | Download |
+|---|---|
+| Wi‑Fi alone, no tunnel | 19.0 Mbit/s |
+| Phone tether alone, no tunnel | 2.5 Mbit/s |
+| LinkFuse, one download | 16.1 Mbit/s |
+| LinkFuse, 4 downloads at once | 14.0 Mbit/s |
+
+What works: all traffic goes through the server (the public IP becomes
+the server's), DNS and ping work, the client reconnects by itself when
+the server restarts, and each link gets its own route to the server.
+
+Not there yet: the tether link was measured at about 33% loss in the
+download direction and was therefore left out, so this run is Wi‑Fi through
+the tunnel, at about 85% of Wi‑Fi alone. Whether that loss is real or a
+measurement bug is the next thing to find out.
 
 ## How it works
 

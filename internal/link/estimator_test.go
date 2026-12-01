@@ -41,19 +41,45 @@ func TestRTTVar(t *testing.T) {
 	}
 }
 
-func TestQueueDelay(t *testing.T) {
+// probes feeds one RTT sample per 50ms, starting at startMs.
+func probes(e *Estimator, startMs float64, rtts ...float64) float64 {
+	ms := startMs
+	for _, r := range rtts {
+		e.OnProbeReply(at(ms).UnixNano(), at(ms+r))
+		ms += 50
+	}
+	return ms
+}
+
+func TestQueueDelaySeesQueue(t *testing.T) {
 	e := NewEstimator(t0)
 	if e.QueueDelay() != 0 {
 		t.Fatal("queue delay before samples")
 	}
-	e.OnProbeReply(at(0).UnixNano(), at(40))    // 40ms: the floor
-	e.OnProbeReply(at(100).UnixNano(), at(190)) // 90ms: 50ms of queue
-	if e.QueueDelay() != 50*time.Millisecond {
-		t.Fatalf("queue delay %v, want 50ms", e.QueueDelay())
+	rtts := make([]float64, 0, 40)
+	for i := 0; i < 20; i++ {
+		rtts = append(rtts, 40)
 	}
-	e.OnProbeReply(at(200).UnixNano(), at(245)) // 45ms
-	if e.QueueDelay() != 5*time.Millisecond {
-		t.Fatalf("queue delay %v, want 5ms", e.QueueDelay())
+	for i := 0; i < 20; i++ {
+		rtts = append(rtts, 100) // a queue builds: +60ms
+	}
+	probes(e, 0, rtts...)
+	if q := e.QueueDelay(); q < 30*time.Millisecond {
+		t.Fatalf("queue delay %v after RTT rose from 40 to 100ms, want >= 30ms", q)
+	}
+}
+
+// Real Wi-Fi: RTT bounces 40/70ms with no queue building. That is jitter,
+// not queueing (found on the first real run: pacing never ramped up).
+func TestQueueDelayIgnoresJitter(t *testing.T) {
+	e := NewEstimator(t0)
+	rtts := make([]float64, 0, 40)
+	for i := 0; i < 20; i++ {
+		rtts = append(rtts, 40, 70)
+	}
+	probes(e, 0, rtts...)
+	if q := e.QueueDelay(); q >= 10*time.Millisecond {
+		t.Fatalf("queue delay %v from jitter alone, want < 10ms", q)
 	}
 }
 
@@ -114,7 +140,8 @@ func TestRateForgetsFastPastWhileQueued(t *testing.T) {
 	if !near(e.Rate(), 1875000, 1) {
 		t.Fatalf("without a queue the 5s max should hold: %v", e.Rate())
 	}
-	e.OnProbeReply(at(2900).UnixNano(), at(3000)) // RTT 100ms: 60ms queue
+	// A sustained queue: RTT stays at 100ms (60ms above the floor).
+	probes(e, 2000, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100)
 	if !near(e.Rate(), 375000, 1) {
 		t.Fatalf("rate %v while queued, want the last second's 375000", e.Rate())
 	}
@@ -137,7 +164,8 @@ func TestLoss(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		e.OnSent(1000, t0)
 	}
-	e.OnAck(proto.AckEntry{Packets: 70, Bytes: 70000}, at(100))
+	// Counted once older than SRTT + 4xRTTVar = 50 + 4x25 = 150ms.
+	e.OnAck(proto.AckEntry{Packets: 70, Bytes: 70000}, at(200))
 	if !near(e.Loss(), 0.3, 1e-9) {
 		t.Fatalf("loss %v", e.Loss())
 	}
@@ -159,6 +187,25 @@ func TestStaleAckIgnored(t *testing.T) {
 	e.OnAck(proto.AckEntry{Packets: 60, Bytes: 60000, RecvNanos: at(30).UnixNano()}, at(150)) // stale copy
 	if e.Loss() != 0 {
 		t.Fatalf("loss %v from a stale ack", e.Loss())
+	}
+}
+
+// A jittery mobile link (RTT swinging 50-250ms): packets that are merely
+// late must not count as lost. Found on the first real run, where the
+// tether showed 30-48% "loss" and was wrongly excluded.
+func TestLossIgnoresLatePacketsOnJitteryLink(t *testing.T) {
+	e := NewEstimator(t0)
+	end := probes(e, -2000, 50, 250, 50, 250, 50, 250, 50, 250, 50, 250, 50, 250, 50, 250, 50, 250, 50, 250)
+	_ = end
+	for i := 0; i < 100; i++ {
+		e.OnSent(1000, at(0))
+	}
+	for i := 0; i < 40; i++ {
+		e.OnSent(1000, at(250)) // still in flight when the ack is built
+	}
+	e.OnAck(proto.AckEntry{Packets: 100, Bytes: 100000, RecvNanos: at(380).UnixNano()}, at(400))
+	if l := e.Loss(); l > 0.05 {
+		t.Fatalf("loss %.2f from late, not lost, packets", l)
 	}
 }
 
