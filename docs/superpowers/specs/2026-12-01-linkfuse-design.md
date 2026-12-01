@@ -1,7 +1,7 @@
 # LinkFuse — Design
 
 Date: 2026-12-01
-Status: Draft, awaiting approval
+Status: Approved by the user on 2026-12-01
 
 ## 1. Intent
 
