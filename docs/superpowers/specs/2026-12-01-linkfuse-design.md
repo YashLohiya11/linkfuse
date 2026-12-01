@@ -143,7 +143,10 @@ changes, so the scheduler adapts:
 - The receiver keeps a buffer ordered by sequence number.
 - In-order packets are released right away.
 - If there is a gap, it waits up to `max(RTT difference between links + 10 ms, 20 ms)`,
-  capped at 150 ms, then skips the gap. The missing packet is treated as
+  capped at 300 ms, then skips the gap. The RTT difference is measured all
+  the time, so the wait adapts when the mobile link's delay rises under
+  load. Per-link pacing (§5.3) limits how much data is queued on each link,
+  so one link's delay can't keep growing. The missing packet is treated as
   lost, and TCP inside the tunnel will resend it.
 - This matters: without reordering, TCP sees out-of-order packets as loss
   and slows down, which would wipe out the speed gain.
@@ -233,3 +236,18 @@ changes, so the scheduler adapts:
   for throughput. The user hasn't said what they use it for most.
 - Name "LinkFuse", Go, MIT license, UDP port 51820.
 - Command line client first, no GUI.
+- **One laptop per server** in v1. Each user runs their own free server, so
+  the server is a simple point-to-point relay with one inner tunnel address
+  pair (10.77.0.1 server, 10.77.0.2 client). The session id stays in the
+  wire format so several clients can be added later without changing it.
+- **Client runs in the foreground** in v1: `linkfuse up` runs until Ctrl+C.
+  `linkfuse status` reads a small local status file the running process
+  writes every second. If it crashes, the next `linkfuse up` (or
+  `linkfuse down`) removes leftover routes first. A Windows service that
+  starts at boot is a later feature.
+
+## 10. Open questions for the user
+
+- Should the hotspot always carry its full share, or only be used when
+  Wi‑Fi alone isn't enough? (Mobile data limits.)
+- Which Oracle region is the VM in? (Sets the delays we test against.)
