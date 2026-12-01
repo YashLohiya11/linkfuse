@@ -1,0 +1,15 @@
+# Build output
+/bin/
+/dist/
+*.exe
+
+# Local configs and keys - never commit these
+*.conf
+*.key
+client.json
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
