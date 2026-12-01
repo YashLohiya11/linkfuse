@@ -5,8 +5,12 @@ package sched
 import "time"
 
 const (
-	// MinRate (bytes/sec) is assumed for links with no measurement yet.
-	MinRate = 125000.0
+	// MinRate (bytes/sec, 4 Mbit/s) is assumed for links with no
+	// measurement yet, and pacing never goes below it. Lightly used links
+	// (the TCP-ACK direction of a download carries ~100 KB/s at 25 Mbit/s)
+	// would otherwise be paced at their low past usage and throttle ACKs
+	// the moment traffic shifts onto them.
+	MinRate = 500000.0
 	// LossCutoff drops a link whose loss is at least this, when a better link exists.
 	LossCutoff = 0.2
 )

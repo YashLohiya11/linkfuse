@@ -30,7 +30,6 @@ const (
 var (
 	ErrTooBig     = errors.New("engine: packet larger than tunnel MTU")
 	ErrNoLink     = errors.New("engine: no usable link")
-	ErrQueueFull  = errors.New("engine: link queue full, packet dropped")
 	ErrBadSession = errors.New("engine: wrong session id")
 	ErrReplay     = errors.New("engine: replayed frame")
 	ErrBadFrame   = errors.New("engine: malformed frame")
@@ -278,9 +277,13 @@ func (e *Engine) SendPacket(ip []byte) error {
 		return ErrNoLink
 	}
 	if len(e.pending) >= queueLimit(st, ls) {
+		// Full: drop the oldest packet, not this one. The newest is often
+		// TCP's retransmission of an earlier loss; dropping that forces a
+		// timeout, while dropping the oldest tells TCP about congestion
+		// sooner and costs one short gap wait at the receiver.
 		e.queueDrops++
-		e.mu.Unlock()
-		return ErrQueueFull
+		e.pending[0] = pendingPkt{}
+		e.pending = e.pending[1:]
 	}
 	// One shared queue in app order; the data seq is the app order. Run
 	// sends each packet on the link where it is predicted to arrive first.
@@ -377,9 +380,9 @@ func (e *Engine) Run(ctx context.Context) {
 }
 
 // rttSpreadLocked is how much later than the fastest link a packet may
-// reasonably arrive: the RTT gap between live links plus 4ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â the largest RTT
-// variation, halved to one-way delay... but kept as a full RTT gap since
-// the probes cannot split it into directions.
+// reasonably arrive: the RTT gap between live links plus 4x the largest RTT
+// variation. It uses whole RTTs, not one-way delays, because probes cannot
+// tell the two directions apart; erring long only delays gap-skipping.
 func (e *Engine) rttSpreadLocked(now time.Time) time.Duration {
 	var lo, hi, jitter time.Duration
 	first := true

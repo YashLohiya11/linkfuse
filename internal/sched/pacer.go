@@ -35,7 +35,7 @@ type Pacer struct {
 	limited bool // the pacer held a packet back since the last SetRate
 }
 
-// NewPacer returns a pacer in startup at startupGain Ã— MinRate.
+// NewPacer returns a pacer in startup at startupGain x MinRate.
 func NewPacer() *Pacer {
 	p := &Pacer{startup: true}
 	p.rate = startupGain * MinRate

@@ -125,17 +125,33 @@ func packet(i int) []byte {
 func sendAll(t *testing.T, e *Engine, n int) {
 	t.Helper()
 	for i := 0; i < n; i++ {
-		for {
-			err := e.SendPacket(packet(i))
-			if err == nil {
-				break
-			}
-			if !errors.Is(err, ErrQueueFull) {
-				t.Fatal(err)
-			}
+		// Stay below the smallest queue limit: a full queue drops packets.
+		for e.Stats().Pending >= minQueue/2 {
 			time.Sleep(time.Millisecond)
 		}
+		if err := e.SendPacket(packet(i)); err != nil {
+			t.Fatal(err)
+		}
 	}
+}
+
+func TestFullQueueDropsOldest(t *testing.T) {
+	c, _, _, ss, cancel := newPair(t, 1)
+	defer cancel()
+	for i := 0; i < 2000; i++ { // far faster than one link drains
+		if err := c.SendPacket(packet(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.Stats().QueueDrops == 0 {
+		t.Fatal("no drops from an overfull queue")
+	}
+	// The newest packet was kept and still arrives.
+	waitFor(t, func() bool {
+		ss.mu.Lock()
+		defer ss.mu.Unlock()
+		return len(ss.pkts) > 0 && bytes.Equal(ss.pkts[len(ss.pkts)-1], packet(1999))
+	}, 10*time.Second, "the newest packet to arrive")
 }
 
 func checkInOrder(t *testing.T, s *sink, n int) {
