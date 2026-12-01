@@ -470,6 +470,9 @@ func (e *Engine) sendPendingLocked(now time.Time, out []outFrame) ([]outFrame, t
 			if !taken[j] {
 				taken[j] = true
 				remaining--
+				// Check the pacer for this packet's own size; waits[] was
+				// only an estimate made with the head packet's size.
+				waits[j], _ = ls[j].pacer.Wait(n, now)
 				if waits[j] == 0 {
 					e.pending = append(e.pending[:k], e.pending[k+1:]...)
 					l := ls[j]

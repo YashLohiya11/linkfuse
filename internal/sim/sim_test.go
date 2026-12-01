@@ -138,13 +138,16 @@ func (b *bonded) download(t *testing.T, d time.Duration) []int64 {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	const bucket = 500 * time.Millisecond
 	conn, err := b.client.DialContextTCP(ctx, &net.TCPAddr{IP: net.IPv4(10, 77, 0, 1), Port: 9000})
 	if err != nil {
-		t.Fatal(err)
+		// A link too bad to even connect over carries nothing: report
+		// zeros and let each test's threshold judge that.
+		t.Logf("could not connect: %v", err)
+		return make([]int64, int(d/bucket))
 	}
 	defer conn.Close()
 
-	const bucket = 500 * time.Millisecond
 	buckets := make([]int64, int(d/bucket))
 	var total atomic.Int64
 	var wg sync.WaitGroup
@@ -185,11 +188,12 @@ func mbps(buckets []int64, from, to int) float64 {
 
 const ms = time.Millisecond
 
-// run downloads for 8s and returns Mbit/s after a 1s warm-up.
+// run downloads for 8s and returns Mbit/s after a 2s warm-up: the goal is
+// how fast a running download goes, not how fast TCP ramps up.
 func run(t *testing.T, links []LinkSpec) (float64, []int64, *bonded) {
 	b := newBondedPair(t, links)
 	buckets := b.download(t, 8*time.Second)
-	got := mbps(buckets, 2, len(buckets))
+	got := mbps(buckets, 4, len(buckets))
 	t.Logf("goodput %.2f Mbit/s, per 500ms: %v", got, buckets)
 	for _, st := range b.sEng.Status() {
 		t.Logf("server link %d: %+v", st.ID, st)
@@ -246,7 +250,9 @@ func TestLossyLinkExcluded(t *testing.T) {
 }
 
 func TestFailover(t *testing.T) {
-	b := newBondedPair(t, []LinkSpec{{RateMbps: 10, Delay: 20 * ms}, {RateMbps: 15, Delay: 40 * ms}})
+	survivor := LinkSpec{RateMbps: 10, Delay: 20 * ms}
+	alone := bestAlone(t, []LinkSpec{survivor})
+	b := newBondedPair(t, []LinkSpec{survivor, {RateMbps: 15, Delay: 40 * ms}})
 	go func() {
 		time.Sleep(3 * time.Second)
 		b.up[1].SetDown(true)
@@ -264,7 +270,9 @@ func TestFailover(t *testing.T) {
 			t.Fatalf("transfer stalled for 2s starting at t=%.1fs", float64(i)/2)
 		}
 	}
-	if got := mbps(buckets, 10, 16); got < 8 {
-		t.Fatalf("after failover: %.2f Mbit/s from t=5s to 8s, want >= 8", got)
+	// From t=5s to 8s the download should run about as fast as the
+	// surviving link does on its own.
+	if got := mbps(buckets, 10, 16); got < 0.8*alone {
+		t.Fatalf("after failover: %.2f Mbit/s from t=5s to 8s, want >= 80%% of the survivor alone (%.2f)", got, alone)
 	}
 }

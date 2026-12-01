@@ -283,6 +283,18 @@ of §5. These replace the earlier text where they differ:
 - **Send queue:** limit = 150 ms at the pacing rate (64–256 packets). When
   full, the oldest packet is dropped, not the newest.
 
+### Required before any real deployment (Plan 2, first task)
+
+The final review of the engine found that keys depend only on (PSK,
+session id, direction) and packet counters restart at 1 in every new
+engine. If the server restarts while the client keeps its session id, or
+two sessions pick the same random id, the same key and nonce would
+encrypt different data, which breaks ChaCha20-Poly1305. The real
+handshake must give every engine instance fresh keys: the client sends a
+random value in Hello, the server answers with its own in HelloAck, and
+both go into the HKDF salt. The replay window then starts fresh with the
+new keys.
+
 ## 12. Open questions for the user
 
 - Which Oracle region is the VM in? (Sets the delays we test against.)

@@ -16,6 +16,7 @@ const (
 
 	startupMaxQueue = 10 * time.Millisecond // startup ends once this much queue builds
 	maxQueue        = 30 * time.Millisecond // above this, skip probing and drain
+	busyFloor       = 125000.0              // pacing floor for a busy, queued link (1 Mbit/s)
 )
 
 var cycleGains = [...]float64{1.25, 0.85, 1, 1, 1, 1, 1, 1}
@@ -45,8 +46,14 @@ func NewPacer() *Pacer {
 // SetRate updates the pacing rate from the measured delivery rate and the
 // link's current queueing delay (latest RTT minus the lowest recent RTT).
 func (p *Pacer) SetRate(measured float64, queueDelay time.Duration) {
-	base := max(measured, MinRate)
 	limited := p.limited
+	// The MinRate floor is for lightly used links. A busy link that shows
+	// a queue really is that slow; pace it at what it delivers.
+	floor := MinRate
+	if limited && queueDelay > startupMaxQueue {
+		floor = busyFloor
+	}
+	base := max(measured, floor)
 	p.limited = false
 	if p.startup {
 		// The rate only "stopped growing" if the link was busy; when the

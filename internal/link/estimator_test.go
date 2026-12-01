@@ -97,6 +97,29 @@ func TestRateWindowExpires(t *testing.T) {
 	}
 }
 
+// A link that slows down (mobile) shows a standing queue; then only the
+// last second of rate samples counts (review finding: 5s max was stale).
+func TestRateForgetsFastPastWhileQueued(t *testing.T) {
+	e := NewEstimator(t0)
+	e.OnProbeReply(at(0).UnixNano(), at(40)) // floor RTT 40ms
+	var bytes uint64
+	for ms := 0.0; ms <= 3000; ms += 100 {
+		if ms <= 1000 {
+			bytes += 187500 // 1.875 MB/s
+		} else {
+			bytes += 37500 // dropped to 375 KB/s
+		}
+		e.OnAck(ack(bytes, ms), at(ms))
+	}
+	if !near(e.Rate(), 1875000, 1) {
+		t.Fatalf("without a queue the 5s max should hold: %v", e.Rate())
+	}
+	e.OnProbeReply(at(2900).UnixNano(), at(3000)) // RTT 100ms: 60ms queue
+	if !near(e.Rate(), 375000, 1) {
+		t.Fatalf("rate %v while queued, want the last second's 375000", e.Rate())
+	}
+}
+
 func TestRateUsesPeerTime(t *testing.T) {
 	e := NewEstimator(t0)
 	// The peer received 125000 bytes over 100ms of its own time, but the
@@ -120,6 +143,22 @@ func TestLoss(t *testing.T) {
 	}
 	if e.BytesSent() != 100000 {
 		t.Fatalf("bytes sent %d", e.BytesSent())
+	}
+}
+
+// Every ack carries all links' counters and travels every link, so a copy
+// from the slow link arrives late with old counters. It must not count as
+// loss (review finding: stale acks could exclude the fast link).
+func TestStaleAckIgnored(t *testing.T) {
+	e := NewEstimator(t0)
+	e.OnProbeReply(at(-50).UnixNano(), at(0)) // RTT 50ms
+	for i := 0; i < 100; i++ {
+		e.OnSent(1000, t0)
+	}
+	e.OnAck(proto.AckEntry{Packets: 100, Bytes: 100000, RecvNanos: at(60).UnixNano()}, at(100))
+	e.OnAck(proto.AckEntry{Packets: 60, Bytes: 60000, RecvNanos: at(30).UnixNano()}, at(150)) // stale copy
+	if e.Loss() != 0 {
+		t.Fatalf("loss %v from a stale ack", e.Loss())
 	}
 }
 

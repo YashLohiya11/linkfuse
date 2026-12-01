@@ -53,6 +53,24 @@ func TestPacerStartupEndsOnQueue(t *testing.T) {
 	}
 }
 
+// The 4 Mbit/s floor is for lightly used links. A busy link with a queue
+// really is that slow (review finding: floor over-fed slow hotspots).
+func TestPacerFloorOnlyWhenNotQueued(t *testing.T) {
+	p := NewPacer()
+	p.startup, p.phase = false, 2 // steady, gain 1 next
+	p.limited = true
+	p.SetRate(200000, 20*time.Millisecond)
+	if p.Rate() != 200000 {
+		t.Fatalf("busy, queued 1.6 Mbit/s link paced at %v, want 200000", p.Rate())
+	}
+	q := NewPacer()
+	q.startup, q.phase = false, 2
+	q.SetRate(200000, 0) // lightly used
+	if q.Rate() != MinRate {
+		t.Fatalf("idle link paced at %v, want the floor %v", q.Rate(), MinRate)
+	}
+}
+
 func TestPacerDrainsInsteadOfProbingWhenQueued(t *testing.T) {
 	p := NewPacer()
 	p.startup = false

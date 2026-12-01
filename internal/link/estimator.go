@@ -19,6 +19,9 @@ const (
 	minRTTWindow = 10 * time.Second
 	probation    = 500 * time.Millisecond
 	minSilence   = 200 * time.Millisecond
+
+	queuedDelay      = 30 * time.Millisecond // a standing queue above this...
+	queuedRateWindow = time.Second           // ...shortens Rate's memory to this
 )
 
 type rttSample struct {
@@ -58,14 +61,17 @@ type Estimator struct {
 	packetsSent uint64
 	sent        []sentSample
 
-	byteAcks  []byteAck
-	rates     []rateSample
-	acks      []ackSample
-	loss      float64
-	lastRecv  time.Time
-	upSince   time.Time
-	everRecv  bool
-	createdAt time.Time
+	byteAcks       []byteAck
+	haveAck        bool
+	lastAckPeer    int64
+	lastAckPackets uint64
+	rates          []rateSample
+	acks           []ackSample
+	loss           float64
+	lastRecv       time.Time
+	upSince        time.Time
+	everRecv       bool
+	createdAt      time.Time
 }
 
 // NewEstimator returns an estimator with no measurements.
@@ -160,6 +166,12 @@ func (e *Estimator) RTTVar() time.Duration { return e.rttvar }
 
 // OnAck records the peer's cumulative receive counters for this link.
 func (e *Estimator) OnAck(a proto.AckEntry, now time.Time) {
+	// Acks travel every link, so a copy from a slower link can arrive after
+	// a newer one. Only counters newer than the last accepted ones count.
+	if e.haveAck && (a.RecvNanos < e.lastAckPeer || a.Packets < e.lastAckPackets) {
+		return
+	}
+	e.haveAck, e.lastAckPeer, e.lastAckPackets = true, a.RecvNanos, a.Packets
 	// Rate sample: bytes the peer received since the newest ack at least
 	// rateSpan older, timed on the peer's clock (when the frames arrived
 	// there), so jitter on the way back cannot inflate it.
@@ -222,11 +234,23 @@ func (e *Estimator) sentAsOf(t time.Time) uint64 {
 // RTT returns the smoothed round-trip time, or 0 before the first sample.
 func (e *Estimator) RTT() time.Duration { return e.srtt }
 
-// Rate returns the max delivery rate (bytes/sec) seen over the last second.
+// Rate returns the max delivery rate (bytes/sec) seen over the last 5s,
+// or over the last 1s while the link shows a standing queue: a link that
+// has slowed down (common on mobile) must not keep its old, faster rate.
 func (e *Estimator) Rate() float64 {
+	if len(e.rates) == 0 {
+		return 0
+	}
+	window := rateWindow
+	if e.QueueDelay() > queuedDelay {
+		window = queuedRateWindow
+	}
+	cut := e.rates[len(e.rates)-1].at.Add(-window)
 	var r float64
 	for _, s := range e.rates {
-		r = max(r, s.rate)
+		if !s.at.Before(cut) {
+			r = max(r, s.rate)
+		}
 	}
 	return r
 }

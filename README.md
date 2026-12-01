@@ -30,15 +30,16 @@ fraction of a second.
 ## Results so far (simulation)
 
 The engine is tested with two simulated links carrying a real TCP download
-(through a userspace TCP/IP stack), for 8 seconds:
+(through a userspace TCP/IP stack), for 8 seconds, measured after a
+2-second warm-up:
 
 | Setup | Download speed |
 |---|---|
-| One 15 Mbit/s link, through the tunnel | 13.0–13.7 Mbit/s |
-| **10 + 15 Mbit/s links, bonded** | **21.3–23.0 Mbit/s** (goal: ≥ 20) |
-| 10 Mbit/s (40 ms RTT) + 15 Mbit/s (300 ms RTT) | 14–19 Mbit/s, vs 6–9 for the best link alone |
-| 10 Mbit/s + a 15 Mbit/s link losing 30% of packets | same as the good link alone (the bad link is dropped) |
-| One link dies after 3 s | keeps going on the other: 7.8–10 Mbit/s afterwards |
+| One 15 Mbit/s link, through the tunnel | 13.7–13.8 Mbit/s |
+| **10 + 15 Mbit/s links, bonded** | **21.8–23.0 Mbit/s** (goal: ≥ 20) |
+| 10 Mbit/s (40 ms RTT) + 15 Mbit/s (300 ms RTT) | 17–21 Mbit/s, vs 8–9 for the best link alone |
+| 10 Mbit/s + a 15 Mbit/s link losing 30% of packets | 8.1–9.1 Mbit/s, same as the good link alone (the bad link is dropped) |
+| The 15 Mbit/s link dies after 3 s | keeps going on the other at 8.4–8.6 Mbit/s |
 
 Run them yourself (takes about 2 minutes):
 

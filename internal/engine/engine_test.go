@@ -154,6 +154,39 @@ func TestFullQueueDropsOldest(t *testing.T) {
 	}, 10*time.Second, "the newest packet to arrive")
 }
 
+// A small packet at the head must not let bigger packets behind it skip
+// their own pacer check (review finding: pacer bypass with mixed sizes).
+func TestPacerNotBypassedByMixedSizes(t *testing.T) {
+	e, err := New(Config{PSK: psk, SessionID: sid, Deliver: func([]byte) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	recs := []*recorder{{}, {}}
+	for id, r := range recs {
+		ls := e.linkLocked(uint8(id), now.Add(-700*time.Millisecond))
+		ls.path = r
+		ls.est.OnReceived(now.Add(-700 * time.Millisecond))
+		ls.est.OnReceived(now)
+		ls.est.OnProbeReply(now.Add(-time.Duration(10+20*id)*time.Millisecond).UnixNano(), now)
+	}
+	// Both pacers start at 1 MB/s with a 5000-byte bucket.
+	if _, ok := e.links[0].pacer.Allow(5000, now); !ok { // empty
+		t.Fatal("setup: could not empty link 0's bucket")
+	}
+	if _, ok := e.links[1].pacer.Allow(4800, now); !ok { // 200 bytes left
+		t.Fatal("setup: could not drain link 1's bucket")
+	}
+	e.pending = append(e.pending, pendingPkt{seq: 1, ip: make([]byte, 40)})
+	for i := 0; i < 20; i++ {
+		e.pending = append(e.pending, pendingPkt{seq: uint64(i + 2), ip: make([]byte, 1400)})
+	}
+	out, _ := e.sendPendingLocked(now, nil)
+	if len(out) > 1 {
+		t.Fatalf("sent %d frames at one instant; the pacer allows at most one small frame", len(out))
+	}
+}
+
 func checkInOrder(t *testing.T, s *sink, n int) {
 	t.Helper()
 	waitFor(t, func() bool { return s.len() == n }, 20*time.Second, "all packets delivered")
